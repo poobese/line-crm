@@ -56,3 +56,30 @@
 
 ## 7. ถ้าอยากได้อะไรเพิ่ม
 บอก Hermes เป็นภาษาพูด เช่น "เพิ่มช่องค้นหาด้วยเบอร์" หรือ "ขอรายงานเฉพาะ OA LAVA345"
+
+
+---
+
+## ระบบออนไลน์อยู่ที่ไหน (อัปเดต 28 พ.ย. 2026)
+
+| ส่วน | ที่อยู่ | ค่าใช้จ่าย |
+|---|---|---|
+| หน้าจอสั่งการ | https://poobese.github.io/line-crm-dash/ | ฟรี (GitHub Pages) |
+| ตัวรับข้อความ + ตัวส่งขอ API | https://line-crm.poobese-cw-c08.workers.dev | ฟรี (Cloudflare Workers) |
+| ฐานข้อมูล | Supabase (project xaokelstdqgowfgqmrzd) | ฟรี |
+
+### ที่อยู่รับข้อความของแต่ละ OA
+`https://line-crm.poobese-cw-c08.workers.dev/webhook/<slug>`
+คัดลอกจากแท็บ **OA** ในหน้าจอได้เลย (ปุ่ม "คัดลอกที่อยู่รับข้อความ")
+
+### ขั้นตอนต่อ LINE OA จริง (ทำครั้งเดียวต่อ OA)
+1. เปิด business.line.me → เลือก OA → Settings → Messaging API
+2. คัดลอก **Channel secret** และ **Channel access token (long-lived)**
+3. กลับมาที่หน้าจอ → แท็บ OA → กรอก slug/ชื่อ/secret/token → บันทึก
+4. ใน LINE console → Webhook URL → วาง `https://line-crm.poobese-cw-c08.workers.dev/webhook/<slug>` → Verify → เปิด "Use webhook"
+5. ปิด "Auto-reply messages" ถ้าให้ระบบอื่นตอบแทน
+
+### ความปลอดภัย
+- secret/token ถูกเข้ารหัสในฐานข้อมูล (pgp_sym_encrypt) — หน้าจอเห็นแค่ 4 ตัวท้าย
+- Worker ไม่เก็บกุญแจฐานข้อมูล ใช้บัญชีผู้ใช้ระบบล็อกอินและสิทธิ์ตาม RLS
+- การส่งข้อความทุกครั้งต้องกดยืนยันในหน้าจอ และมี dry-run นับจำนวนก่อน

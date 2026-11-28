@@ -135,47 +135,6 @@ async function storeEvents(env, oa, events, at) {
   await rest(env, `crm_oas?id=eq.${oa.id}`, token, { method: 'PATCH', prefer: 'return=minimal', body: JSON.stringify({ last_event_at: iso }) }).catch(() => {});
 }
 
-/* ---------- /api/oa ---------- */
-async function handleOa(env, request, user) {
-  if (request.method === 'GET') {
-    const r = await rest(env, 'crm_oas?select=id,slug,name,brand,legacy_webhook,status,notes,last_event_at,last_error,created_at&order=created_at', user.token);
-    const oas = r.ok ? await r.json() : [];
-    const t = await rest(env, 'rpc/crm_oa_tails', user.token, { method: 'POST', body: '{}' });
-    const tails = t.ok ? await t.json() : [];
-    const map = new Map((tails || []).map((x) => [x.oa_id, x]));
-    return json({ oas: (oas || []).map((o) => ({ ...o,
-      has_secret: !!map.get(o.id)?.secret_tail, has_token: !!map.get(o.id)?.token_tail,
-      secret_tail: map.get(o.id)?.secret_tail || null, token_tail: map.get(o.id)?.token_tail || null,
-      webhook_path: `/webhook/${o.slug}` })) });
-  }
-  if (request.method === 'POST') {
-    const b = await request.json().catch(() => ({}));
-    if (!b.slug || !SLUG_RE.test(String(b.slug).toLowerCase())) return json({ error: 'slug ต้องเป็น a-z0-9_- ความยาว 2–31' }, 400);
-    if (!b.name) return json({ error: 'ต้องมีชื่อ OA' }, 400);
-    if (!b.channel_secret && !b.channel_access_token) return json({ error: 'ต้องมี secret หรือ token อย่างน้อย 1 อย่าง' }, 400);
-    const r = await rest(env, 'rpc/crm_oa_upsert', user.token, { method: 'POST', body: JSON.stringify({ p: b }) });
-    if (!r.ok) return json({ error: 'บันทึก OA ไม่สำเร็จ', detail: (await r.text()).slice(0, 200) }, 502);
-    const out = await r.json();
-    cache.delete(String(b.slug).toLowerCase());
-    return json({ ok: true, oa: { ...out, webhook_path: `/webhook/${out.slug}`, status: b.status || 'active' } });
-  }
-  if (request.method === 'PATCH') {
-    const { id, status, name, brand, legacy_webhook } = await request.json().catch(() => ({}));
-    if (!id) return json({ error: 'ต้องมี id' }, 400);
-    if (status && !['active', 'paused', 'disabled'].includes(status)) return json({ error: 'status ไม่ถูกต้อง' }, 400);
-    const body = { updated_at: new Date().toISOString() };
-    if (status) body.status = status;
-    if (name) body.name = name;
-    if (brand !== undefined) body.brand = brand;
-    if (legacy_webhook !== undefined) body.legacy_webhook = legacy_webhook;
-    const r = await rest(env, `crm_oas?id=eq.${id}`, user.token, { method: 'PATCH', prefer: 'return=minimal', body: JSON.stringify(body) });
-    if (!r.ok) return json({ error: 'แก้ไม่สำเร็จ' }, 502);
-    cache.clear();
-    return json({ ok: true });
-  }
-  return json({ error: 'method not allowed' }, 405);
-}
-
 /* ---------- /api/push ---------- */
 async function handlePush(env, request, user) {
   if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405);
@@ -273,7 +232,6 @@ export default {
     if (url.pathname.startsWith('/api/')) {
       const user = await userFromReq(env, request);
       if (!user) return json({ error: 'unauthorized' }, 401);
-      if (url.pathname === '/api/oa') return handleOa(env, request, user);
       if (url.pathname === '/api/push') return handlePush(env, request, user);
       return json({ error: 'unknown api' }, 404);
     }

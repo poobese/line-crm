@@ -90,9 +90,9 @@ button:active{transform:translateY(1px)}
   font-variant-numeric:tabular-nums;
 }
 .stat span{font-size:11.5px;color:var(--muted)}
-.tabs{display:flex;gap:6px;margin:2px 0 12px;overflow-x:auto;padding-bottom:3px;scrollbar-width:none}
+.tabs{display:flex;gap:6px;margin:2px 0 12px;overflow-x:auto;padding:0 10px 3px 0;scrollbar-width:none;scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch}
 .tabs::-webkit-scrollbar{display:none}
-.tabs button{
+.tabs button{flex:0 0 auto;scroll-snap-align:start;
   flex:0 0 auto;background:rgba(18,8,11,.85);border:1px solid rgba(255,45,85,.20);
   color:#c2ada6;font-size:12.5px;padding:9px 13px;border-radius:99px;font-weight:600;
 }
@@ -378,6 +378,7 @@ pre{font-family:inherit}
 <script type="module">
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 const sb=createClient('https://xaokelstdqgowfgqmrzd.supabase.co','sb_publishable_SCOtZysGOrneVX_H-7B2Iw_obAoYY6I',{auth:{persistSession:true,autoRefreshToken:true}});
+const API_BASE='https://line-crm.poobese-cw-c08.workers.dev';
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const num=n=>(n==null?'—':Number(n).toLocaleString('th-TH'));
@@ -460,7 +461,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
 
 async function api(path, body, method='POST'){
   const {data:{session}}=await sb.auth.getSession();
-  const r=await fetch(path,{method,headers:{'Content-Type':'application/json',Authorization:'Bearer '+(session?.access_token||'')},
+  const r=await fetch(API_BASE+path,{method,headers:{'Content-Type':'application/json',Authorization:'Bearer '+(session?.access_token||'')},
     body: method==='GET'?undefined:JSON.stringify(body)});
   return {ok:r.ok,status:r.status,json:await r.json().catch(()=>({}))};
 }
@@ -512,38 +513,43 @@ $('oaSave').onclick=async()=>{
     legacy_webhook:$('oaLegacy').value.trim()||null,channel_secret:$('oaSecret').value.trim()||null,
     channel_access_token:$('oaToken').value.trim()||null};
   $('oaMsg').className='msg';$('oaMsg').textContent='กำลังบันทึก…';
-  const {ok,status,json}=await api('/api/oa',payload);
-  if(!ok){$('oaMsg').className='msg err';$('oaMsg').textContent='ผิดพลาด ('+status+'): '+(json.error||'');return;}
-  $('oaMsg').textContent='บันทึกแล้ว · ที่อยู่รับข้อความ: '+location.origin+json.oa.webhook_path;
+  const {data,error}=await sb.rpc('crm_oa_upsert',{p:payload});
+  if(error){$('oaMsg').className='msg err';$('oaMsg').textContent='ผิดพลาด: '+error.message;return;}
+  $('oaMsg').textContent='บันทึกแล้ว · ที่อยู่รับข้อความ: '+API_BASE+'/webhook/'+(data&&data.slug||payload.slug);
   $('oaSecret').value='';$('oaToken').value='';
   loadOas();
 };
 
 async function loadOas(){
-  const {ok,json}=await api('/api/oa',null,'GET');
-  if(!ok){$('oaList').innerHTML='<p class="msg err">อ่านรายการ OA ไม่ได้ (ต้อง deploy API บน Vercel)</p>';return;}
-  $('oaList').innerHTML=(json.oas||[]).map(o=>`
-    <div style="border-bottom:1px solid var(--line);padding:9px 0">
+  const {data,error}=await sb.from('crm_oas').select('id,slug,name,status,legacy_webhook,last_event_at,last_error').order('created_at');
+  if(error){$('oaList').innerHTML='<p class="msg err">'+esc(error.message)+'</p>';return;}
+  const t=await sb.rpc('crm_oa_tails');
+  const tails=new Map(((t.data)||[]).map(x=>[x.oa_id,x]));
+  $('oaList').innerHTML=(data||[]).map(o=>{
+    const tail=tails.get(o.id)||{};
+    return `
+    <div style="border-bottom:1px solid rgba(255,45,85,.12);padding:9px 0">
       <div class="row" style="justify-content:space-between">
         <span style="font-size:13.5px;font-weight:600">${esc(o.name)}</span>
         <span class="badge ${o.status==='active'?'on-pill':'off-pill'}">${esc(o.status)}</span>
       </div>
       <div style="font-size:11px;color:var(--muted);margin:3px 0">
-        ${esc(location.origin)}${esc(o.webhook_path)} · secret ${o.has_secret?'✅ ••••'+esc(o.secret_tail||''):'❌'} · token ${o.has_token?'✅':'❌'}
+        ${esc(API_BASE)}/webhook/${esc(o.slug)} · secret ${tail.secret_tail?'✅ ••••'+esc(tail.secret_tail):'❌'} · token ${tail.token_tail?'✅':'❌'}
       </div>
       <div class="row" style="margin-top:4px">
-        <button class="ghost" data-copy="${esc(location.origin)}${esc(o.webhook_path)}">คัดลอก URL</button>
+        <button class="ghost" data-copy="${esc(API_BASE)}/webhook/${esc(o.slug)}">คัดลอกที่อยู่รับข้อความ</button>
         <button class="ghost" data-toggle="${o.id}" data-status="${o.status}">${o.status==='active'?'หยุด':'เปิดใช้'}</button>
       </div>
-    </div>`).join('')||'<p class="msg">ยังไม่มี OA</p>';
+    </div>`;
+  }).join('')||'<p class="msg">ยังไม่มี OA — กรอกด้านบนเพื่อเพิ่ม</p>';
 
   $('oaList').querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{
     try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent='คัดลอกแล้ว ✓';}catch{prompt('คัดลอก:',b.dataset.copy);}
   });
   $('oaList').querySelectorAll('[data-toggle]').forEach(b=>b.onclick=async()=>{
     const next=b.dataset.status==='active'?'paused':'active';
-    const r=await api('/api/oa',{id:Number(b.dataset.toggle),status:next},'PATCH');
-    if(!r.ok){alert('แก้ไม่สำเร็จ: '+(r.json.error||r.status));return;}
+    const {error}=await sb.from('crm_oas').update({status:next,updated_at:new Date().toISOString()}).eq('id',Number(b.dataset.toggle));
+    if(error){alert('แก้ไม่สำเร็จ: '+error.message);return;}
     loadOas();
   });
 }
