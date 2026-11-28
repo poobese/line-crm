@@ -1,30 +1,56 @@
 // ═══════════════════════════════════════════════════════════════════════
-// LINE Webhook Proxy — ไฟล์เดียวจบ (วางใน Cloudflare Dashboard ได้เลย)
+// LINE Webhook Proxy — ไฟล์เดียวจบ (วางใน Cloudflare Worker ได้เลย)
 //
-// วิธี deploy (ไม่ต้องใช้คำสั่ง)
-//   1) Cloudflare → Workers & Pages → Create → Worker → ตั้งชื่อ line-webhook
-//   2) Edit code → ลบของเดิม → วางไฟล์นี้ทั้งไฟล์ → Deploy
-//   3) Settings → Variables and Secrets เพิ่ม
-//        MASTER_KEY                 (Secret)  คีย์ถอดรหัส OA — ต้องตรงกับที่ตั้งใน Vercel
-//        SUPABASE_URL               (Text)    https://<project>.supabase.co
-//        SUPABASE_SERVICE_ROLE_KEY  (Secret)
-//        LEGACY_WEBHOOK_DEFAULT     (Text)    URL webhook ระบบแชทเดิม (ถ้าใช้ค่าเดียวกันทุก OA)
-//   4) เอา URL ของ Worker ไปใส่ใน LINE Developers:  https://<worker>/webhook/<slug>
+// ต้องตั้งค่า (Settings → Variables and Secrets):
+//   SUPABASE_URL        (Text)    https://<project>.supabase.co
+//   SUPABASE_ANON_KEY   (Text)    คีย์ anon (ค่าสาธารณะ)
+//   DB_EMAIL            (Secret)  อีเมลบัญชีผู้ใช้ระบบ
+//   DB_PASSWORD         (Secret)  รหัสผ่านบัญชีนั้น
+//   LEGACY_WEBHOOK_DEFAULT (Text, ไม่บังคับ) ที่อยู่รับข้อความของระบบแชทเดิม
 //
-// ไม่ต้องเปิด compatibility flag (ใช้ WebCrypto ล้วน)
+// เส้นทาง:  /webhook/<slug ของ OA>     ตรวจสุขภาพ:  /health
+// ไม่ต้องมีกุญแจฐานข้อมูลใน Worker — secret ของ OA ถูกถอดรหัสในฐานข้อมูล
 // ═══════════════════════════════════════════════════════════════════════
 
 const CACHE_TTL_MS = 60_000;
 const cache = new Map();
+let session = { token: null, exp: 0 };
+
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+
+/* ---------- ล็อกอินบัญชีระบบ (เก็บ token ไว้ใช้ซ้ำ) ---------- */
+async function getToken(env) {
+  if (session.token && Date.now() < session.exp) return session.token;
+  const r = await fetch(`${env.SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: env.DB_EMAIL, password: env.DB_PASSWORD }),
+  });
+  if (!r.ok) return null;
+  const d = await r.json();
+  session = { token: d.access_token, exp: Date.now() + 45 * 60 * 1000 };
+  return session.token;
+}
+
+function rest(env, path, token, init = {}) {
+  return fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, {
+    ...init,
+    headers: {
+      apikey: env.SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates,return=minimal',
+      ...(init.headers || {}),
+    },
+  });
+}
 
 /* ---------- ตรวจลายเซ็น LINE (HMAC-SHA256 base64) ---------- */
 async function verifySignature(rawBody, channelSecret, signature) {
   if (!rawBody || !channelSecret || !signature) return false;
   const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey('raw', enc.encode(channelSecret),
-    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const key = await crypto.subtle.importKey('raw', enc.encode(channelSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(rawBody)));
   let bin = '';
   for (const b of mac) bin += String.fromCharCode(b);
@@ -36,20 +62,6 @@ async function verifySignature(rawBody, channelSecret, signature) {
   return diff === 0;
 }
 
-/* ---------- ถอดรหัสความลับ OA (AES-256-GCM · iv12|tag16|cipher) ---------- */
-async function decryptSecret(payloadB64, masterKey) {
-  if (!payloadB64 || !masterKey) return null;
-  const raw = Uint8Array.from(atob(String(payloadB64)), (c) => c.charCodeAt(0));
-  const iv = raw.slice(0, 12), tag = raw.slice(12, 28), data = raw.slice(28);
-  const masterHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(masterKey)));
-  const key = await crypto.subtle.importKey('raw', masterHash, 'AES-GCM', false, ['decrypt']);
-  const merged = new Uint8Array(data.length + tag.length);
-  merged.set(data, 0); merged.set(tag, data.length);
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, merged);
-  return new TextDecoder().decode(plain);
-}
-
-/* ---------- แปลง event LINE → งานที่ต้องทำ ---------- */
 function parseEvent(ev) {
   if (!ev || !ev.type) return null;
   const uid = ev.source?.userId || null;
@@ -64,20 +76,6 @@ function parseEvent(ev) {
   }
 }
 
-/* ---------- เรียก Supabase ด้วย service role ---------- */
-function svc(env, path, init = {}) {
-  return fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, {
-    ...init,
-    headers: {
-      apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: 'resolution=merge-duplicates,return=minimal',
-      ...(init.headers || {}),
-    },
-  });
-}
-
 function slugFromPath(pathname) {
   const m = pathname.match(/^\/webhook\/([a-z0-9_-]+)$/i);
   return m ? m[1].toLowerCase() : null;
@@ -86,57 +84,61 @@ function slugFromPath(pathname) {
 async function loadOa(env, slug) {
   const hit = cache.get(slug);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.oa;
-  const r = await svc(env, `crm_oas?slug=eq.${encodeURIComponent(slug)}&select=id,slug,name,status,legacy_webhook`);
+  const token = await getToken(env);
+  if (!token) return null;
+
+  const r = await rest(env, `crm_oas?slug=eq.${encodeURIComponent(slug)}&select=id,slug,name,status,legacy_webhook`, token);
   if (!r.ok) return null;
   const rows = await r.json();
   const oa = Array.isArray(rows) ? rows[0] : null;
   if (!oa || oa.status !== 'active') { cache.set(slug, { at: Date.now(), oa: null }); return null; }
 
-  const s = await svc(env, `crm_oa_secrets?oa_id=eq.${oa.id}&select=secret_enc`);
-  const srows = s.ok ? await s.json() : [];
-  const enc = Array.isArray(srows) ? srows[0]?.secret_enc : null;
-  let secret = null;
-  if (enc && env.MASTER_KEY) {
-    try { secret = await decryptSecret(enc, env.MASTER_KEY); } catch { secret = null; }
-  }
-  if (!secret) secret = env[`OA_${slug.toUpperCase()}_SECRET`] || null;
+  const s = await rest(env, 'rpc/crm_webhook_secret', token, { method: 'POST', body: JSON.stringify({ p_slug: slug }) });
+  const secret = s.ok ? JSON.parse(await s.text()) : null;
+
   const full = { ...oa, secret };
   cache.set(slug, { at: Date.now(), oa: full });
   return full;
 }
 
 async function storeEvents(env, oa, events, at) {
+  const token = await getToken(env);
+  if (!token) return;
   const iso = new Date(at).toISOString();
   for (const ev of events) {
     const job = parseEvent(ev);
     if (!job || !job.lineUserId) continue;
     if (job.kind === 'message') {
-      await svc(env, 'crm_contacts?on_conflict=line_user_id', {
+      await rest(env, 'crm_contacts?on_conflict=line_user_id', token, {
         method: 'POST',
         body: JSON.stringify([{ line_user_id: job.lineUserId, brand: oa.slug, last_inbound_at: iso, updated_at: iso }]),
       }).catch(() => {});
-      await svc(env, 'crm_messages', {
+      await rest(env, 'crm_messages', token, {
         method: 'POST',
         body: JSON.stringify([{ line_user_id: job.lineUserId, direction: 'in', message_type: job.messageType || 'text',
           text: job.text || null, raw: ev, sent_at: iso }]),
       }).catch(() => {});
     } else if (job.kind === 'follow' || job.kind === 'unfollow') {
-      await svc(env, 'crm_contacts?on_conflict=line_user_id', {
+      await rest(env, 'crm_contacts?on_conflict=line_user_id', token, {
         method: 'POST',
         body: JSON.stringify([{ line_user_id: job.lineUserId, brand: oa.slug, blocked: job.kind === 'unfollow', updated_at: iso }]),
       }).catch(() => {});
     }
   }
-  await svc(env, `crm_oas?id=eq.${oa.id}`, { method: 'PATCH', body: JSON.stringify({ last_event_at: iso }) }).catch(() => {});
+  await rest(env, `crm_oas?id=eq.${oa.id}`, token, { method: 'PATCH', body: JSON.stringify({ last_event_at: iso }) }).catch(() => {});
 }
+
+export function __resetSession() { session = { token: null, exp: 0 }; cache.clear(); }
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
-      const r = await svc(env, 'crm_oas?select=slug,status&order=created_at').catch(() => null);
-      const oas = r && r.ok ? await r.json() : [];
+      const token = await getToken(env);
+      if (!token) return json({ ok: false, error: 'login failed (ตรวจ DB_EMAIL / DB_PASSWORD / SUPABASE_ANON_KEY)' }, 500);
+      const r = await rest(env, 'crm_oas?select=slug,status&order=created_at', token);
+      const oas = r.ok ? await r.json() : [];
       return json({ ok: true, worker: 'line-webhook-proxy', oas });
     }
     if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405);
@@ -146,7 +148,7 @@ export default {
 
     const oa = await loadOa(env, slug);
     if (!oa) return json({ error: 'oa not found or paused', slug }, 404);
-    if (!oa.secret) return json({ error: 'oa has no secret configured', slug }, 503);
+    if (!oa.secret) return json({ error: 'oa has no channel secret', slug }, 503);
 
     const raw = await request.text();
     const sig = request.headers.get('x-line-signature');
@@ -154,7 +156,6 @@ export default {
 
     let body;
     try { body = JSON.parse(raw); } catch { return json({ ok: false, error: 'bad json' }, 400); }
-    const now = Date.now();
 
     const legacy = oa.legacy_webhook || env.LEGACY_WEBHOOK_DEFAULT;
     if (legacy) {
@@ -166,7 +167,7 @@ export default {
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
 
-    const store = storeEvents(env, oa, body.events || [], now).catch(() => {});
+    const store = storeEvents(env, oa, body.events || [], Date.now()).catch(() => {});
     if (ctx?.waitUntil) ctx.waitUntil(store); else await store;
 
     return json({ ok: true, oa: slug, events: (body.events || []).length, forwarded: !!legacy });
