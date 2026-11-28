@@ -1,0 +1,9 @@
+{
+  "name": "line-crm-command-center",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/",
+    "dev": "node scripts/local-server.mjs"
+  }
+}

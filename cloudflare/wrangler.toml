@@ -1,0 +1,13 @@
+name = "line-webhook-proxy"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# โดเมน: ใช้ subdomain ของ Cloudflare ที่มีอยู่ เช่น
+# routes = [{ pattern = "hook.example.com/webhook/*", zone_name = "example.com" }]
+
+[vars]
+# ไม่เก็บความลับในไฟล์นี้ — ตั้งด้วย `wrangler secret put OA_LVUP345_SECRET`
+# OA_LVUP345_SECRET / OA_LAVA345_SECRET / OA_NEW_SECRET
+# LEGACY_WEBHOOK_DEFAULT หรือ LEGACY_WEBHOOK_<OA>
+# SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY

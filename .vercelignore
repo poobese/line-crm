@@ -1,0 +1,5 @@
+tests/
+cloudflare/
+docs/
+memory/
+*.md
