@@ -1,28 +1,31 @@
 // ═══════════════════════════════════════════════════════════════════════
-// LINE Webhook Proxy — ไฟล์เดียวจบ (วางใน Cloudflare Worker ได้เลย)
+// LINE CRM — Cloudflare Worker ตัวเดียวจบ (รับข้อความ + API ของหน้าจอ)
 //
-// ต้องตั้งค่า (Settings → Variables and Secrets):
-//   SUPABASE_URL        (Text)    https://<project>.supabase.co
-//   SUPABASE_ANON_KEY   (Text)    คีย์ anon (ค่าสาธารณะ)
-//   DB_EMAIL            (Secret)  อีเมลบัญชีผู้ใช้ระบบ
-//   DB_PASSWORD         (Secret)  รหัสผ่านบัญชีนั้น
-//   LEGACY_WEBHOOK_DEFAULT (Text, ไม่บังคับ) ที่อยู่รับข้อความของระบบแชทเดิม
+// ตั้งค่า (Settings → Variables and Secrets):
+//   SUPABASE_URL, SUPABASE_ANON_KEY        (Text)
+//   DB_EMAIL, DB_PASSWORD                  (Secret) บัญชีผู้ใช้ระบบ
+//   LEGACY_WEBHOOK_DEFAULT                 (Text, ไม่บังคับ)
 //
-// เส้นทาง:  /webhook/<slug ของ OA>     ตรวจสุขภาพ:  /health
-// ไม่ต้องมีกุญแจฐานข้อมูลใน Worker — secret ของ OA ถูกถอดรหัสในฐานข้อมูล
+// เส้นทาง: /webhook/<slug> · /api/oa · /api/push · /health
 // ═══════════════════════════════════════════════════════════════════════
 
+const SB = (env) => env.SUPABASE_URL;
 const CACHE_TTL_MS = 60_000;
 const cache = new Map();
 let session = { token: null, exp: 0 };
 
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-headers': 'authorization, content-type, apikey',
+  'access-control-allow-methods': 'GET, POST, PATCH, OPTIONS',
+};
 const json = (body, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', ...CORS } });
 
-/* ---------- ล็อกอินบัญชีระบบ (เก็บ token ไว้ใช้ซ้ำ) ---------- */
-async function getToken(env) {
+/* ---------- บัญชีผู้ใช้ระบบ (สำหรับ webhook) ---------- */
+async function serviceToken(env) {
   if (session.token && Date.now() < session.exp) return session.token;
-  const r = await fetch(`${env.SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+  const r = await fetch(`${SB(env)}/auth/v1/token?grant_type=password`, {
     method: 'POST',
     headers: { apikey: env.SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: env.DB_EMAIL, password: env.DB_PASSWORD }),
@@ -33,20 +36,29 @@ async function getToken(env) {
   return session.token;
 }
 
+async function userFromReq(env, request) {
+  const t = (request.headers.get('authorization') || '').replace(/^Bearer /i, '');
+  if (!t) return null;
+  const r = await fetch(`${SB(env)}/auth/v1/user`, { headers: { apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${t}` } });
+  if (!r.ok) return null;
+  const u = await r.json();
+  return { ...u, token: t };
+}
+
 function rest(env, path, token, init = {}) {
-  return fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, {
+  return fetch(`${SB(env)}/rest/v1/${path}`, {
     ...init,
     headers: {
       apikey: env.SUPABASE_ANON_KEY,
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
-      Prefer: 'resolution=merge-duplicates,return=minimal',
+      Prefer: init.prefer || 'return=representation',
       ...(init.headers || {}),
     },
   });
 }
 
-/* ---------- ตรวจลายเซ็น LINE (HMAC-SHA256 base64) ---------- */
+/* ---------- ตรวจลายเซ็น LINE ---------- */
 async function verifySignature(rawBody, channelSecret, signature) {
   if (!rawBody || !channelSecret || !signature) return false;
   const enc = new TextEncoder();
@@ -76,33 +88,28 @@ function parseEvent(ev) {
   }
 }
 
-function slugFromPath(pathname) {
-  const m = pathname.match(/^\/webhook\/([a-z0-9_-]+)$/i);
-  return m ? m[1].toLowerCase() : null;
-}
+const slugFromPath = (p) => { const m = p.match(/^\/webhook\/([a-z0-9_-]+)$/i); return m ? m[1].toLowerCase() : null; };
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,30}$/;
 
 async function loadOa(env, slug) {
   const hit = cache.get(slug);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.oa;
-  const token = await getToken(env);
+  const token = await serviceToken(env);
   if (!token) return null;
-
   const r = await rest(env, `crm_oas?slug=eq.${encodeURIComponent(slug)}&select=id,slug,name,status,legacy_webhook`, token);
   if (!r.ok) return null;
   const rows = await r.json();
   const oa = Array.isArray(rows) ? rows[0] : null;
   if (!oa || oa.status !== 'active') { cache.set(slug, { at: Date.now(), oa: null }); return null; }
-
   const s = await rest(env, 'rpc/crm_webhook_secret', token, { method: 'POST', body: JSON.stringify({ p_slug: slug }) });
   const secret = s.ok ? JSON.parse(await s.text()) : null;
-
   const full = { ...oa, secret };
   cache.set(slug, { at: Date.now(), oa: full });
   return full;
 }
 
 async function storeEvents(env, oa, events, at) {
-  const token = await getToken(env);
+  const token = await serviceToken(env);
   if (!token) return;
   const iso = new Date(at).toISOString();
   for (const ev of events) {
@@ -110,22 +117,142 @@ async function storeEvents(env, oa, events, at) {
     if (!job || !job.lineUserId) continue;
     if (job.kind === 'message') {
       await rest(env, 'crm_contacts?on_conflict=line_user_id', token, {
-        method: 'POST',
+        method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
         body: JSON.stringify([{ line_user_id: job.lineUserId, brand: oa.slug, last_inbound_at: iso, updated_at: iso }]),
       }).catch(() => {});
       await rest(env, 'crm_messages', token, {
-        method: 'POST',
+        method: 'POST', prefer: 'return=minimal',
         body: JSON.stringify([{ line_user_id: job.lineUserId, direction: 'in', message_type: job.messageType || 'text',
           text: job.text || null, raw: ev, sent_at: iso }]),
       }).catch(() => {});
     } else if (job.kind === 'follow' || job.kind === 'unfollow') {
       await rest(env, 'crm_contacts?on_conflict=line_user_id', token, {
-        method: 'POST',
+        method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
         body: JSON.stringify([{ line_user_id: job.lineUserId, brand: oa.slug, blocked: job.kind === 'unfollow', updated_at: iso }]),
       }).catch(() => {});
     }
   }
-  await rest(env, `crm_oas?id=eq.${oa.id}`, token, { method: 'PATCH', body: JSON.stringify({ last_event_at: iso }) }).catch(() => {});
+  await rest(env, `crm_oas?id=eq.${oa.id}`, token, { method: 'PATCH', prefer: 'return=minimal', body: JSON.stringify({ last_event_at: iso }) }).catch(() => {});
+}
+
+/* ---------- /api/oa ---------- */
+async function handleOa(env, request, user) {
+  if (request.method === 'GET') {
+    const r = await rest(env, 'crm_oas?select=id,slug,name,brand,legacy_webhook,status,notes,last_event_at,last_error,created_at&order=created_at', user.token);
+    const oas = r.ok ? await r.json() : [];
+    const t = await rest(env, 'rpc/crm_oa_tails', user.token, { method: 'POST', body: '{}' });
+    const tails = t.ok ? await t.json() : [];
+    const map = new Map((tails || []).map((x) => [x.oa_id, x]));
+    return json({ oas: (oas || []).map((o) => ({ ...o,
+      has_secret: !!map.get(o.id)?.secret_tail, has_token: !!map.get(o.id)?.token_tail,
+      secret_tail: map.get(o.id)?.secret_tail || null, token_tail: map.get(o.id)?.token_tail || null,
+      webhook_path: `/webhook/${o.slug}` })) });
+  }
+  if (request.method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    if (!b.slug || !SLUG_RE.test(String(b.slug).toLowerCase())) return json({ error: 'slug ต้องเป็น a-z0-9_- ความยาว 2–31' }, 400);
+    if (!b.name) return json({ error: 'ต้องมีชื่อ OA' }, 400);
+    if (!b.channel_secret && !b.channel_access_token) return json({ error: 'ต้องมี secret หรือ token อย่างน้อย 1 อย่าง' }, 400);
+    const r = await rest(env, 'rpc/crm_oa_upsert', user.token, { method: 'POST', body: JSON.stringify({ p: b }) });
+    if (!r.ok) return json({ error: 'บันทึก OA ไม่สำเร็จ', detail: (await r.text()).slice(0, 200) }, 502);
+    const out = await r.json();
+    cache.delete(String(b.slug).toLowerCase());
+    return json({ ok: true, oa: { ...out, webhook_path: `/webhook/${out.slug}`, status: b.status || 'active' } });
+  }
+  if (request.method === 'PATCH') {
+    const { id, status, name, brand, legacy_webhook } = await request.json().catch(() => ({}));
+    if (!id) return json({ error: 'ต้องมี id' }, 400);
+    if (status && !['active', 'paused', 'disabled'].includes(status)) return json({ error: 'status ไม่ถูกต้อง' }, 400);
+    const body = { updated_at: new Date().toISOString() };
+    if (status) body.status = status;
+    if (name) body.name = name;
+    if (brand !== undefined) body.brand = brand;
+    if (legacy_webhook !== undefined) body.legacy_webhook = legacy_webhook;
+    const r = await rest(env, `crm_oas?id=eq.${id}`, user.token, { method: 'PATCH', prefer: 'return=minimal', body: JSON.stringify(body) });
+    if (!r.ok) return json({ error: 'แก้ไม่สำเร็จ' }, 502);
+    cache.clear();
+    return json({ ok: true });
+  }
+  return json({ error: 'method not allowed' }, 405);
+}
+
+/* ---------- /api/push ---------- */
+async function handlePush(env, request, user) {
+  if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405);
+  const { campaign_id: id, confirm, dry_run: dryRun, limit: rawLimit } = await request.json().catch(() => ({}));
+  if (!id) return json({ error: 'ต้องมี campaign_id' }, 400);
+  const limit = Math.min(Math.max(Number(rawLimit) || 100, 1), 500);
+
+  const cr = await rest(env, `crm_campaigns?id=eq.${id}&select=*`, user.token);
+  const rows = cr.ok ? await cr.json() : [];
+  const camp = Array.isArray(rows) ? rows[0] : null;
+  if (!camp) return json({ error: 'ไม่พบแคมเปญ' }, 404);
+  if (camp.status === 'sent') return json({ error: 'แคมเปญนี้ส่งแล้ว' }, 409);
+
+  const ar = await rest(env, 'rpc/crm_audience', user.token, {
+    method: 'POST', body: JSON.stringify({ p: { ...(camp.segment || {}), limit } }),
+  });
+  const audience = ar.ok ? await ar.json() : [];
+  const recipients = (Array.isArray(audience) ? audience : []).map((x) => x.line_user_id);
+
+  if (dryRun) {
+    await rest(env, `crm_campaigns?id=eq.${id}`, user.token, {
+      method: 'PATCH', prefer: 'return=minimal',
+      body: JSON.stringify({ dry_run_at: new Date().toISOString(), preview_count: recipients.length }),
+    });
+    return json({ ok: true, dry_run: true, would_send: recipients.length, sample: recipients.slice(0, 3).map((u) => u.slice(0, 6) + '…') });
+  }
+  if (String(confirm || '').toUpperCase() !== 'SEND') return json({ error: "ต้องยืนยันด้วย confirm='SEND'", would_send: recipients.length }, 400);
+
+  let slug = camp.segment?.oa || null;
+  if (!slug) {
+    const oasRes = await rest(env, 'crm_oas?select=slug&status=eq.active&order=created_at&limit=1', user.token);
+    const oas = oasRes.ok ? await oasRes.json() : [];
+    slug = oas?.[0]?.slug || null;
+  }
+  let lineToken = null;
+  if (slug) {
+    const t = await rest(env, 'rpc/crm_oa_token', user.token, { method: 'POST', body: JSON.stringify({ p_slug: slug }) });
+    lineToken = t.ok ? JSON.parse(await t.text()) : null;
+  }
+  if (!lineToken) return json({ error: 'ยังไม่มี Channel access token ของ OA — เพิ่มที่แท็บ OA ก่อน' }, 503);
+
+  await rest(env, `crm_campaigns?id=eq.${id}`, user.token, {
+    method: 'PATCH', prefer: 'return=minimal',
+    body: JSON.stringify({ status: 'sending', approved_by: user.email || 'owner', approved_at: new Date().toISOString() }),
+  });
+
+  const message = camp.flex
+    ? { type: 'flex', altText: String(camp.flex.altText || camp.title || '').slice(0, 400), contents: camp.flex.contents }
+    : { type: 'text', text: camp.body };
+
+  const result = { sent: 0, failed: 0, errors: [] };
+  for (const uid of recipients) {
+    try {
+      const r = await fetch('https://api.line.me/v2/bot/message/push', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${lineToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: uid, messages: [message] }),
+      });
+      const body = r.ok ? '' : (await r.text()).slice(0, 200);
+      if (r.ok) result.sent++; else { result.failed++; if (result.errors.length < 5) result.errors.push(`${r.status} ${body.slice(0, 120)}`); }
+      await rest(env, 'crm_sends', user.token, {
+        method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
+        body: JSON.stringify([{ campaign_id: Number(id), line_user_id: uid, status: r.ok ? 'sent' : 'failed', http_status: r.status, error: r.ok ? null : body, sent_at: new Date().toISOString() }]),
+      }).catch(() => {});
+      await new Promise((res) => setTimeout(res, 40));
+    } catch (e) {
+      result.failed++;
+      if (result.errors.length < 5) result.errors.push(String(e.message).slice(0, 120));
+    }
+  }
+
+  const status = result.sent > 0 ? 'sent' : 'failed';
+  await rest(env, `crm_campaigns?id=eq.${id}`, user.token, {
+    method: 'PATCH', prefer: 'return=minimal',
+    body: JSON.stringify({ status, sent_at: new Date().toISOString(), result }),
+  });
+  return json({ ok: true, ...result, recipients: recipients.length });
 }
 
 export function __resetSession() { session = { token: null, exp: 0 }; cache.clear(); }
@@ -133,16 +260,25 @@ export function __resetSession() { session = { token: null, exp: 0 }; cache.clea
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
 
     if (url.pathname === '/health') {
-      const token = await getToken(env);
-      if (!token) return json({ ok: false, error: 'login failed (ตรวจ DB_EMAIL / DB_PASSWORD / SUPABASE_ANON_KEY)' }, 500);
+      const token = await serviceToken(env);
+      if (!token) return json({ ok: false, error: 'login failed (ตรวจ DB_EMAIL / DB_PASSWORD)' }, 500);
       const r = await rest(env, 'crm_oas?select=slug,status&order=created_at', token);
       const oas = r.ok ? await r.json() : [];
-      return json({ ok: true, worker: 'line-webhook-proxy', oas });
+      return json({ ok: true, worker: 'line-crm', oas });
     }
-    if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405);
 
+    if (url.pathname.startsWith('/api/')) {
+      const user = await userFromReq(env, request);
+      if (!user) return json({ error: 'unauthorized' }, 401);
+      if (url.pathname === '/api/oa') return handleOa(env, request, user);
+      if (url.pathname === '/api/push') return handlePush(env, request, user);
+      return json({ error: 'unknown api' }, 404);
+    }
+
+    if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405);
     const slug = slugFromPath(url.pathname);
     if (!slug) return json({ error: 'unknown endpoint', hint: 'ใช้ /webhook/<slug>' }, 404);
 
@@ -159,14 +295,10 @@ export default {
 
     const legacy = oa.legacy_webhook || env.LEGACY_WEBHOOK_DEFAULT;
     if (legacy) {
-      const p = fetch(legacy, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-line-signature': sig || '', 'x-line-oa': slug },
-        body: raw,
-      }).then((r) => r.ok).catch(() => false);
+      const p = fetch(legacy, { method: 'POST', headers: { 'content-type': 'application/json', 'x-line-signature': sig || '', 'x-line-oa': slug }, body: raw })
+        .then((r) => r.ok).catch(() => false);
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
-
     const store = storeEvents(env, oa, body.events || [], Date.now()).catch(() => {});
     if (ctx?.waitUntil) ctx.waitUntil(store); else await store;
 
